@@ -1,0 +1,54 @@
+[project]
+name = "repo-visual-backend"
+version = "0.1.0"
+description = "Analyzes React + FastAPI + PostgreSQL repos and maps their structure"
+authors = [
+    { name = "Ian Miller", email = "iansm643@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.20.1",
+    "anthropic>=2.16.0",
+    "fastapi>=0.165.0",
+    "networkx>=3.7",
+    "psycopg[binary]>=3.3.9",
+    "pydantic-settings>=2.16.3",
+    "sqlalchemy>=2.0",
+    "sse-starlette>=3.7.1",
+    "tree-sitter>=0.27.0",
+    "tree-sitter-typescript>=0.23.2",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["tests/fixtures"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["SIM102"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
+"app/services/secrets.py" = ["E501"]  # long regexes read better on one line
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+exclude = ["tests/fixtures"]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
