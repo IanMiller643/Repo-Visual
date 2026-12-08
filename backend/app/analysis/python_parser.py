@@ -5,6 +5,7 @@ describing the source text.
 """
 
 import ast
+import re
 from pathlib import PurePosixPath
 
 from app.analysis.model import DbOp, ImportRef, ParsedFile, Symbol
@@ -329,8 +330,125 @@ def _class_symbol(cls: ast.ClassDef, orm_bases: set[str]) -> Symbol:
         kind=kind,
         line=cls.lineno,
         end_line=cls.end_lineno or cls.lineno,
-        meta={"bases": bases, "table_kw": table_kw, "tablename": tablename},
+        meta={
+            "bases": bases,
+            "table_kw": table_kw,
+            "tablename": tablename,
+            "fields": _class_fields(cls),
+        },
     )
+
+
+COLUMN_CALLS = {"Field", "Column", "mapped_column"}
+RELATIONSHIP_CALLS = {"Relationship", "relationship"}
+TYPE_WRAPPERS = {"Mapped", "Optional", "list", "List", "set", "Set", "ClassVar", "Annotated"}
+
+
+def _is_true(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Constant) and node.value is True
+
+
+def _short_type(node: ast.AST) -> str:
+    """`Mapped[uuid.UUID | None]` -> "UUID"; `sa.String(50)` -> "String(50)"."""
+    if isinstance(node, ast.Subscript) and last_name(node.value) in {"Mapped", "Optional"}:
+        return _short_type(node.slice)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):  # X | None
+        parts = [p for p in (node.left, node.right) if not _is_none(p)]
+        if len(parts) == 1:
+            return _short_type(parts[0])
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.replace(" | None", "")
+    return re.sub(r"\b\w+\.", "", ast.unparse(node))  # drop module prefixes: uuid.UUID -> UUID
+
+
+def _is_none(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _model_in(annotation: ast.AST | None) -> str | None:
+    """The model a relationship points at: `list["Item"]`, `Mapped["User | None"]` -> name."""
+    for name in names_in(annotation):
+        if name not in TYPE_WRAPPERS:
+            return name
+    for sub in ast.walk(annotation) if annotation is not None else []:
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            head = sub.value.split("|")[0].strip()
+            if head.isidentifier() and head[:1].isupper():
+                return head
+    return None
+
+
+def _class_fields(cls: ast.ClassDef) -> list[dict]:
+    """Columns and relationships declared in a class body (SQLModel or SQLAlchemy style).
+
+    Inherited fields are merged in later by the graph builder, which can follow base classes
+    into other files.
+    """
+    fields = []
+    for stmt in cls.body:
+        annotation: ast.AST | None = None
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name, annotation, value = stmt.target.id, stmt.annotation, stmt.value
+            if last_name(annotation) == "ClassVar" or (
+                isinstance(annotation, ast.Subscript) and last_name(annotation.value) == "ClassVar"
+            ):
+                continue
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Call)
+            and last_name(stmt.value.func) in COLUMN_CALLS | RELATIONSHIP_CALLS
+        ):  # old-style SQLAlchemy: `id = Column(Integer, primary_key=True)`
+            name, value = stmt.targets[0].id, stmt.value
+        else:
+            continue
+        if name.startswith("__") or name == "model_config":
+            continue
+        call = value if isinstance(value, ast.Call) else None
+        func = last_name(call.func) if call is not None else None
+        field: dict = {"name": name, "line": stmt.lineno}
+
+        if call is not None and func in RELATIONSHIP_CALLS:
+            first = call.args[0] if call.args else None
+            target = str_const(first) or (last_name(first) if first is not None else None)
+            back = str_const(keyword(call, "back_populates")) or str_const(keyword(call, "backref"))
+            annotation_text = ast.unparse(annotation) if annotation is not None else ""
+            field.update(
+                relationship=True,
+                target=target or _model_in(annotation),
+                many=any(f"{w}[" in annotation_text for w in ("list", "List", "set", "Set")),
+            )
+            if back:
+                field["back_populates"] = back
+            fields.append(field)
+            continue
+
+        type_node = annotation
+        if type_node is None and call is not None:  # Column(Integer, ForeignKey("user.id"))
+            type_node = next(
+                (a for a in call.args if last_name(getattr(a, "func", a)) != "ForeignKey"), None
+            )
+        field["type"] = _short_type(type_node) if type_node is not None else "?"
+        if call is not None:
+            if _is_true(keyword(call, "primary_key")):
+                field["pk"] = True
+            if _is_true(keyword(call, "unique")):
+                field["unique"] = True
+            fk = str_const(keyword(call, "foreign_key"))
+            for sub in ast.walk(call):
+                if fk is None and isinstance(sub, ast.Call) and last_name(sub.func) == "ForeignKey":
+                    fk = str_const(sub.args[0]) if sub.args else None
+            if fk:
+                field["fk"] = fk
+        annotation_text = ast.unparse(annotation) if annotation is not None else ""
+        nullable_kw = keyword(call, "nullable") if call is not None else None
+        if isinstance(nullable_kw, ast.Constant):
+            field["nullable"] = nullable_kw.value is True
+        else:
+            field["nullable"] = "None" in annotation_text or "Optional" in annotation_text
+        fields.append(field)
+    return fields
 
 
 def _scan_module_calls(tree: ast.Module) -> tuple[dict[str, dict], list[dict], set[str]]:
@@ -406,6 +524,28 @@ def python_file_role(path: str, symbols: list[Symbol]) -> str:
     return "module"
 
 
+def _path_constants(tree: ast.Module) -> dict[str, str]:
+    """UPPER_CASE string constants that look like URL paths, at module or class level.
+
+    e.g. `API_V1_STR: str = "/api/v1"` in a Settings class, so a router mounted with
+    `prefix=settings.API_V1_STR` gets its real path.
+    """
+    found: dict[str, str] = {}
+    bodies = [tree.body] + [n.body for n in tree.body if isinstance(n, ast.ClassDef)]
+    for body in bodies:
+        for stmt in body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target, value = stmt.targets[0], stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                target, value = stmt.target, stmt.value
+            else:
+                continue
+            text = str_const(value)
+            if isinstance(target, ast.Name) and target.id.isupper() and text and text[:1] == "/":
+                found[target.id] = text
+    return found
+
+
 def parse_python(path: str, source: str) -> ParsedFile:
     parsed = ParsedFile(path=path, language="python")
     try:
@@ -420,6 +560,7 @@ def parse_python(path: str, source: str) -> ParsedFile:
 
     routers, includes, orm_bases = _scan_module_calls(tree)
     parsed.meta.update(routers=routers, includes=includes, orm_bases=sorted(orm_bases))
+    parsed.meta["path_constants"] = _path_constants(tree)
 
     dirs = {part.lower() for part in PurePosixPath(path).parts[:-1]}
     stem = PurePosixPath(path).stem.lower()

@@ -26,15 +26,14 @@ export function HomePage() {
   }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6 px-4 py-12">
+    // The home page uses green as its accent color instead of the app-wide indigo.
+    <div className="mx-auto max-w-3xl space-y-6 px-4 py-12 [--color-primary:#15803d]">
       <header className="space-y-2">
         <h1 className="flex items-center gap-2 text-3xl font-bold">
           <GitBranch className="text-primary" /> Repo Visual
         </h1>
         <p className="text-muted-foreground">
-          Paste a GitHub link to a React + FastAPI + PostgreSQL project. We read its code (never
-          run it), map how it's organised, and point out structure that will get in the way as it
-          grows.
+          Welcome to Repo-Visual! Paste a GitHub link to a React + FastAPI + PostgreSQL project. Repo-Visual will read through the code its code, map out how it's organized, and display its overall structure so you get a better sense of what the code base is doing.
         </p>
       </header>
 

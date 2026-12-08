@@ -1,5 +1,8 @@
 """End-to-end analysis of tests/fixtures/fullstack (no network, no database)."""
 
+from textwrap import dedent
+
+from app.analysis.analyzer import analyze_directory
 from app.analysis.graph import best_route_match, normalize_url, split_path
 from app.analysis.rules import feature_of
 
@@ -110,3 +113,72 @@ def test_url_normalisation_and_matching():
     assert best_route_match("/users/me", "GET", routes) == ("r2", "confirmed")
     assert best_route_match("/users/{userId}", "GET", routes) == ("r1", "confirmed")
     assert best_route_match("/users/me", "POST", routes) is None
+    # a tie on fixed segments goes to the route whose fixed segments all match
+    assert best_route_match("/users/{userId}", "GET", routes[::-1]) == ("r1", "confirmed")
+
+
+def test_generated_client_settings_prefix_and_table_references(tmp_path):
+    """A generated OpenAPI service class, a router mounted at settings.API_V1_STR, and two
+    SQLModel tables whose columns are partly inherited."""
+    files = {
+        "backend/app/core/config.py": """
+            class Settings:
+                API_V1_STR: str = "/api/v1"
+            settings = Settings()
+        """,
+        "backend/app/models.py": """
+            from sqlmodel import Field, Relationship, SQLModel
+            class UserBase(SQLModel):
+                email: str
+            class User(UserBase, table=True):
+                id: int = Field(primary_key=True)
+                items: list["Item"] = Relationship(back_populates="owner")
+            class Item(SQLModel, table=True):
+                id: int = Field(primary_key=True)
+                owner_id: int = Field(foreign_key="user.id")
+                owner: User | None = Relationship(back_populates="items")
+        """,
+        "backend/app/main.py": """
+            from fastapi import APIRouter, FastAPI
+            from app.core.config import settings
+            router = APIRouter(prefix="/users")
+            @router.get("/{user_id}")
+            def read_user(user_id: int): ...
+            @router.get("/me")
+            def read_me(): ...
+            app = FastAPI()
+            app.include_router(router, prefix=settings.API_V1_STR)
+        """,
+        "frontend/src/client/sdk.gen.ts": """
+            import { client } from "./client.gen";
+            export class UsersService {
+                static readUser(options: O) {
+                    return (options.client ?? client).get({ url: "/api/v1/users/{user_id}", ...options });
+                }
+            }
+        """,
+        "frontend/src/client/client.gen.ts": "export const client = createClient();",
+        "frontend/src/client/index.ts": 'export * from "./sdk.gen";',
+        "frontend/src/Profile.tsx": """
+            import { UsersService } from "./client";
+            export function Profile() { UsersService.readUser({}); return <div />; }
+        """,
+    }
+    for path, source in files.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(dedent(source))
+    result = analyze_directory(tmp_path, "mini")
+    g = result.graph
+
+    method = "sym:frontend/src/client/sdk.gen.ts#UsersService.readUser"
+    route = "sym:backend/app/main.py#read_user"
+    assert g.nodes[route]["label"] == "GET /api/v1/users/{user_id}"
+    assert ("sym:frontend/src/Profile.tsx#Profile", method) in edges(result, "calls")
+    assert g.edges[method, route, "http_request"]["confidence"] == "confirmed"
+
+    user = g.nodes["table:user"]["meta"]
+    assert [c["name"] for c in user["columns"]] == ["email", "id"]  # inherited first
+    assert [r["name"] for r in user["relationships"]] == ["items"]
+    ref = g.edges["table:item", "table:user", "references"]
+    assert ref["confidence"] == "confirmed"
+    assert ref["meta"]["via"] == ["owner_id → user.id"]

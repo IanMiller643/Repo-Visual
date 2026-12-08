@@ -85,6 +85,35 @@ def _object_prop(obj: Node | None, key: str) -> Node | None:
     return None
 
 
+def _literal(node: Node | None) -> str | None:
+    """Value of a string literal only (not `{variable}` placeholders)."""
+    return string_value(node) if node is not None and node.type == "string" else None
+
+
+def _config_http_call(name: str, args: list[Node], line: int) -> HttpCall | None:
+    """A call that passes `{ url: "/...", method? }`, as generated OpenAPI clients do:
+
+    hey-api:            (options.client ?? client).post({ url: "/api/v1/users/", ...options })
+    openapi-ts-codegen: __request(OpenAPI, { method: "GET", url: "/api/v1/users/" })
+    axios:              api.request({ method: "post", url: "/users" })
+    """
+    config = next(
+        (a for a in args[:2] if a.type == "object" and _object_prop(a, "url") is not None), None
+    )
+    if config is None:
+        return None
+    url = string_value(_object_prop(config, "url"))
+    if url is None or not (url.startswith("/") or "://" in url):
+        return None
+    verb = name.rsplit(".", 1)[-1].lstrip("_").lower()
+    method = _literal(_object_prop(config, "method"))
+    if verb in HTTP_VERBS - {"request"}:
+        method = method or verb
+    elif verb != "request" and method is None:
+        return None  # e.g. navigate({ url }): no sign this is an HTTP call
+    return HttpCall((method or "GET").upper(), url, "client", line)
+
+
 class _Scanner:
     """Collects calls, JSX renders and HTTP calls inside one subtree."""
 
@@ -133,6 +162,10 @@ class _Scanner:
                 url = string_value(first)
                 method = string_value(_object_prop(second, "method")) or "GET"
             self.http_calls.append(HttpCall(method.upper(), url, "axios", line))
+            return
+        config_call = _config_http_call(name, arg_nodes, line)
+        if config_call is not None:
+            self.http_calls.append(config_call)
             return
         if "." in name:
             receiver, verb = name.rsplit(".", 1)
@@ -331,6 +364,11 @@ class _FileParser:
             name = text(node.child_by_field_name("name"))
             heritage = next((c for c in node.children if c.type == "class_heritage"), None)
             is_component = bool(re.search(r"\b(Component|PureComponent)\b", text(heritage)))
+            if not is_component and self._add_methods(name, node):
+                # A service class (e.g. a generated `UsersService`): each method that makes
+                # HTTP calls is its own symbol, so `UsersService.readUsers()` links to it.
+                self._add_symbol(name, "class", _Scanner(self.http_clients), node)
+                return [name]
             self._add_function(name, node, node, is_class_component=is_component)
             return [name]
         if node.type in {"lexical_declaration", "variable_declaration"}:
@@ -364,6 +402,21 @@ class _FileParser:
             return []
         module_scanner.scan(node)
         return []
+
+    def _add_methods(self, class_name: str, cls: Node) -> bool:
+        """Add `Class.method` symbols for methods that make HTTP calls. True if any did."""
+        body = cls.child_by_field_name("body")
+        methods = []
+        for member in body.named_children if body is not None else []:
+            if member.type != "method_definition":
+                continue
+            scanner = _Scanner(self.http_clients)
+            scanner.scan(member)
+            if scanner.http_calls:
+                methods.append((text(member.child_by_field_name("name")), scanner, member))
+        for method, scanner, member in methods:
+            self._add_symbol(f"{class_name}.{method}", "api_client", scanner, member)
+        return bool(methods)
 
     def _add_function(
         self, name: str, body: Node, span: Node, is_class_component: bool = False

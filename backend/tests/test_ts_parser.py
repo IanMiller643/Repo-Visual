@@ -93,3 +93,41 @@ def test_reexports_and_type_only_imports():
 def test_class_component():
     pf = parse("export class Old extends React.Component { render() { return null; } }")
     assert pf.symbol("Old").kind == "component"
+
+
+def test_generated_openapi_client_methods_are_http_calls():
+    pf = parse(
+        """
+        import { client } from "./client.gen";
+        import { request as __request } from "./core/request";
+
+        export class UsersService {
+            public static readUsers(options?: Options) {
+                return (options?.client ?? client).get<R, E>({ url: "/api/v1/users/", ...options });
+            }
+            public static createUser(options: Options) {
+                return (options.client ?? client).post({ url: "/api/v1/users/", ...options });
+            }
+            private static helper() { return 1; }
+        }
+
+        export const readItem = (data: Data) =>
+            __request(OpenAPI, { method: "GET", url: "/api/v1/items/{id}", path: { id: data.id } });
+
+        export function goHome() { navigate({ url: "/home" }); }
+        """,
+        "src/client/sdk.gen.ts",
+    )
+    kinds = {s.name: s.kind for s in pf.symbols}
+    assert kinds == {
+        "UsersService": "class",
+        "UsersService.readUsers": "api_client",
+        "UsersService.createUser": "api_client",
+        "readItem": "api_client",
+        "goHome": "function",
+    }
+    calls = {s.name: [(h.method, h.url) for h in s.http_calls] for s in pf.symbols}
+    assert calls["UsersService.readUsers"] == [("GET", "/api/v1/users/")]
+    assert calls["UsersService.createUser"] == [("POST", "/api/v1/users/")]
+    assert calls["readItem"] == [("GET", "/api/v1/items/{id}")]
+    assert pf.role == "api_client"
