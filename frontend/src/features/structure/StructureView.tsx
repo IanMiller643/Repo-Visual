@@ -14,12 +14,25 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import type { EdgeType, Finding, Graph } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import { ancestorsOf, buildView, indexGraph, initialExpanded, ROOT_ID } from './buildView'
+import {
+  ancestorsOf,
+  buildFlowView,
+  buildView,
+  indexGraph,
+  initialExpanded,
+  layerCounts,
+  representative,
+  ROOT_ID,
+} from './buildView'
 import { GraphNodeCard, type GraphFlowNode } from './GraphNodeCard'
-import { computeLayout } from './layout'
-import { ALL_EDGE_TYPES, EDGE_STYLES, LEGEND, nodeColors } from './style'
+import { computeLayout, NODE_WIDTH, nodeHeight, type Band } from './layout'
+import { LayerBand, type LayerBandNode } from './LayerBand'
+import { ALL_EDGE_TYPES, EDGE_STYLES, LAYER_STYLES, LEGEND, nodeColors } from './style'
+import { indexFlow, traceFlow } from './trace'
 
-const nodeTypes = { graphNode: GraphNodeCard }
+const nodeTypes = { graphNode: GraphNodeCard, layerBand: LayerBand }
+type FlowNode = GraphFlowNode | LayerBandNode
+const BAND_PREFIX = 'band:'
 const MAX_VISIBLE = 600
 
 interface Props {
@@ -27,6 +40,9 @@ interface Props {
   findings: Finding[]
   selectedNodeId: string | null
   focusNodeIds: string[]
+  /** When set, the map shows only the request flow through this node, without folders. */
+  flowRootId: string | null
+  onExitFlow: () => void
   onSelectNode: (id: string | null) => void
 }
 
@@ -38,11 +54,20 @@ export function StructureView(props: Props) {
   )
 }
 
-function StructureCanvas({ graph, findings, selectedNodeId, focusNodeIds, onSelectNode }: Props) {
+function StructureCanvas({
+  graph,
+  findings,
+  selectedNodeId,
+  focusNodeIds,
+  flowRootId,
+  onExitFlow,
+  onSelectNode,
+}: Props) {
   const index = useMemo(() => indexGraph(graph), [graph])
+  const counts = useMemo(() => layerCounts(index), [index])
   const [expanded, setExpanded] = useState(() => initialExpanded(index))
   const [edgeTypes, setEdgeTypes] = useState<Set<EdgeType>>(() => new Set(ALL_EDGE_TYPES))
-  const { fitView } = useReactFlow()
+  const { fitView, fitBounds } = useReactFlow()
 
   // When a finding is selected, open every folder that contains one of its nodes.
   // (Adjusting state while rendering when a prop changes, as the React docs recommend.)
@@ -63,36 +88,71 @@ function StructureCanvas({ graph, findings, selectedNodeId, focusNodeIds, onSele
     })
   }, [])
 
+  const flowIndex = useMemo(() => indexFlow(graph), [graph])
+  const rootFlow = useMemo(() => traceFlow(flowIndex, flowRootId), [flowIndex, flowRootId])
   const view = useMemo(
-    () => buildView(index, expanded, edgeTypes, new Set(focusNodeIds), findings),
-    [index, expanded, edgeTypes, focusNodeIds, findings],
+    () =>
+      rootFlow
+        ? buildFlowView(index, rootFlow, edgeTypes, findings)
+        : buildView(index, expanded, edgeTypes, new Set(focusNodeIds), findings),
+    [rootFlow, index, expanded, edgeTypes, focusNodeIds, findings],
   )
   const tooBig = view.nodes.length > MAX_VISIBLE
 
+  // The request flow through the selected node. Everything else is dimmed; this never
+  // changes the layout, only how boxes and edges are drawn.
+  const [traceOn, setTraceOn] = useState(true)
+  const flow = useMemo(
+    () => (traceOn ? traceFlow(flowIndex, selectedNodeId) : null),
+    [traceOn, flowIndex, selectedNodeId],
+  )
+  const flowReps = useMemo(
+    () =>
+      !flow
+        ? null
+        : rootFlow // flow view: boxes are drawn as themselves, never folded into a folder
+          ? new Set(flow.nodes.keys())
+          : new Set([...flow.nodes.keys()].map((id) => representative(index, id, expanded))),
+    [flow, rootFlow, index, expanded],
+  )
+
   // ELK runs asynchronously (it's an external system), so the effect only stores its
   // result; everything else below is derived from `layout` during render.
-  const [layout, setLayout] = useState<{ forView: typeof view; positions: Map<string, { x: number; y: number }> } | null>(null)
+  const [layout, setLayout] = useState<{
+    forView: typeof view
+    positions: Map<string, { x: number; y: number }>
+    bands: Band[]
+  } | null>(null)
   // Positions of nodes the user dragged by hand (cleared on every new layout).
   const [moved, setMoved] = useState<Map<string, { x: number; y: number }>>(() => new Map())
   useEffect(() => {
     if (tooBig) return
     let cancelled = false
-    computeLayout(
-      view.nodes.map((n) => n.id),
-      view.edges,
-    ).then((positions) => {
+    computeLayout(view.nodes, view.tree).then(({ positions, bands }) => {
       if (cancelled) return
-      setLayout({ forView: view, positions })
+      setLayout({ forView: view, positions, bands })
       setMoved(new Map())
-      requestAnimationFrame(() => void fitView({ padding: 0.1, duration: 300 }))
+      // Zoom to what was asked for (a finding, or a request flow) rather than the whole map.
+      // Bounds come from the layout itself, so they don't wait for React Flow to measure boxes.
+      const focused = view.nodes.filter((n) => n.highlighted && positions.has(n.id))
+      requestAnimationFrame(() => {
+        if (focused.length === 0) return void fitView({ padding: 0.1, duration: 300 })
+        const xs = focused.map((n) => positions.get(n.id)!.x)
+        const ys = focused.map((n) => positions.get(n.id)!.y)
+        const x = Math.min(...xs)
+        const y = Math.min(...ys)
+        const width = Math.max(...xs) + NODE_WIDTH - x
+        const height = Math.max(...focused.map((n) => positions.get(n.id)!.y + nodeHeight(n.node))) - y
+        void fitBounds({ x, y, width, height }, { padding: 0.15, duration: 300 })
+      })
     })
     return () => {
       cancelled = true
     }
-  }, [view, tooBig, fitView])
+  }, [view, tooBig, fitView, fitBounds])
   const layingOut = !tooBig && layout?.forView !== view
 
-  const onNodesChange = useCallback((changes: NodeChangeset<GraphFlowNode>) => {
+  const onNodesChange = useCallback((changes: NodeChangeset<FlowNode>) => {
     const drags = changes.toArray().filter((c) => c.type === 'position' && c.position)
     if (drags.length === 0) return
     setMoved((prev) => {
@@ -102,36 +162,60 @@ function StructureCanvas({ graph, findings, selectedNodeId, focusNodeIds, onSele
     })
   }, [])
 
-  const flowNodes = useMemo<GraphFlowNode[]>(() => {
+  const flowNodes = useMemo<FlowNode[]>(() => {
     if (!layout) return []
-    return layout.forView.nodes.map((n) => ({
+    // Bands come first and sit underneath everything else.
+    const bands: LayerBandNode[] = layout.bands.map((band) => ({
+      id: BAND_PREFIX + band.layer,
+      type: 'layerBand',
+      position: { x: band.x, y: band.y },
+      data: { ...band, count: counts[band.layer] },
+      draggable: false,
+      selectable: false,
+      focusable: false,
+      zIndex: -1,
+    }))
+    const boxes: GraphFlowNode[] = layout.forView.nodes.map((n) => ({
       id: n.id,
       type: 'graphNode',
       position: moved.get(n.id) ?? layout.positions.get(n.id) ?? { x: 0, y: 0 },
-      data: { ...n, selected: n.id === selectedNodeId, onToggle: toggle },
+      data: {
+        ...n,
+        selected: n.id === selectedNodeId,
+        dimmed: flowReps !== null && !flowReps.has(n.id),
+        onToggle: toggle,
+      },
     }))
-  }, [layout, moved, selectedNodeId, toggle])
+    return [...bands, ...boxes]
+  }, [layout, moved, selectedNodeId, flowReps, toggle, counts])
 
   const flowEdges = useMemo<Edge[]>(() => {
     if (!layout) return []
     return layout.forView.edges.map((e) => {
       const style = EDGE_STYLES[e.type]
+      const inFlow = flow !== null && e.rawIds.some((id) => flow.edges.has(id))
+      const dimmed = flow !== null && !inFlow
+      const width = e.type === 'contains' ? 1 : Math.min(1 + Math.log2(e.count), 4)
       return {
         id: e.id,
         source: e.source,
         target: e.target,
-        label: e.type === 'contains' ? undefined : e.count > 1 ? `${style.label} ×${e.count}` : style.label,
+        label:
+          e.type === 'contains' || dimmed ? undefined : e.count > 1 ? `${style.label} ×${e.count}` : style.label,
         labelStyle: { fontSize: 9, fill: style.color },
         labelBgStyle: { fill: '#f8fafc' },
+        animated: inFlow,
+        zIndex: inFlow ? 1 : 0,
         style: {
           stroke: style.color,
-          strokeWidth: e.type === 'contains' ? 1 : Math.min(1 + Math.log2(e.count), 4),
+          strokeWidth: inFlow ? width + 1.5 : width,
           strokeDasharray: e.confidence === 'inferred' || e.type === 'contains' ? '4 3' : undefined,
+          opacity: dimmed ? 0.12 : 1,
         },
         markerEnd: e.type === 'contains' ? undefined : { type: MarkerType.ArrowClosed, color: style.color },
       }
     })
-  }, [layout])
+  }, [layout, flow])
 
   const toggleEdgeType = (type: EdgeType) =>
     setEdgeTypes((prev) => {
@@ -159,20 +243,44 @@ function StructureCanvas({ graph, findings, selectedNodeId, focusNodeIds, onSele
           </button>
         ))}
         <span className="ml-auto flex gap-1">
-          <Button variant="outline" size="sm" onClick={() => setExpanded(initialExpanded(index))}>
-            Collapse all
-          </Button>
           <Button
-            variant="outline"
+            variant={traceOn ? 'default' : 'outline'}
             size="sm"
-            onClick={() =>
-              setExpanded(new Set([...index.nodes.keys()].filter((id) => id.startsWith('folder:'))))
-            }
+            onClick={() => setTraceOn((on) => !on)}
+            title="When a box is selected, highlight everything that leads to it and everything it leads to"
           >
-            Expand folders
+            Trace flow
           </Button>
+          {!rootFlow && (
+            <>
+              <Button variant="outline" size="sm" onClick={() => setExpanded(initialExpanded(index))}>
+                Collapse all
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  setExpanded(new Set([...index.nodes.keys()].filter((id) => id.startsWith('folder:'))))
+                }
+              >
+                Expand folders
+              </Button>
+            </>
+          )}
         </span>
       </div>
+      {rootFlow && (
+        <div className="flex items-center gap-2 border-b border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs text-indigo-900">
+          <span>
+            Showing only the request flow through{' '}
+            <strong>{index.nodes.get(flowRootId ?? '')?.label ?? flowRootId}</strong> ({view.nodes.length} boxes):
+            what leads to it, and what it leads to.
+          </span>
+          <Button size="sm" variant="outline" className="ml-auto" onClick={onExitFlow}>
+            Back to the folder map
+          </Button>
+        </div>
+      )}
       <div className="relative flex-1">
         {tooBig ? (
           <div className="flex h-full items-center justify-center p-8 text-center text-sm text-muted-foreground">
@@ -185,8 +293,10 @@ function StructureCanvas({ graph, findings, selectedNodeId, focusNodeIds, onSele
             edges={flowEdges}
             nodeTypes={nodeTypes}
             onNodesChange={onNodesChange}
-            onNodeClick={(_, node) => onSelectNode(node.id === ROOT_ID ? null : node.id)}
-            onNodeDoubleClick={(_, node) => toggle(node.id)}
+            onNodeClick={(_, node) =>
+              onSelectNode(node.id === ROOT_ID || node.id.startsWith(BAND_PREFIX) ? null : node.id)
+            }
+            onNodeDoubleClick={(_, node) => !node.id.startsWith(BAND_PREFIX) && toggle(node.id)}
             onPaneClick={() => onSelectNode(null)}
             nodesConnectable={false}
             minZoom={0.05}
@@ -197,7 +307,12 @@ function StructureCanvas({ graph, findings, selectedNodeId, focusNodeIds, onSele
             <MiniMap
               pannable
               zoomable
-              nodeColor={(n) => nodeColors((n as unknown as GraphFlowNode).data.node).border}
+              nodeColor={(n) => {
+                const node = n as FlowNode
+                return node.type === 'layerBand'
+                  ? LAYER_STYLES[node.data.layer].bg
+                  : nodeColors(node.data.node).border
+              }}
             />
           </ReactFlow>
         )}

@@ -150,3 +150,40 @@ def test_deleting_an_object_loaded_with_session_get_is_a_write():
     )
     ops = [(op.op, op.model) for op in pf.symbol("delete_item").db_ops]
     assert ops == [("read", "Item"), ("write", "Item")]
+
+
+def test_model_fields_columns_and_relationships():
+    pf = parse(
+        """
+        import uuid
+        from sqlmodel import Field, Relationship, SQLModel
+        from sqlalchemy import Column, ForeignKey, Integer, String
+        from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+        class Item(ItemBase, table=True):
+            id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+            owner_id: uuid.UUID = Field(foreign_key="user.id", nullable=False)
+            owner: "User | None" = Relationship(back_populates="items")
+            note: str | None = None
+
+        class Post(Base):
+            __tablename__ = "posts"
+            id = Column(Integer, primary_key=True)
+            author_id = Column(Integer, ForeignKey("authors.id"))
+            title: Mapped[str] = mapped_column(String(200), unique=True)
+            tags: Mapped[list["Tag"]] = relationship(back_populates="post")
+        """
+    )
+    item = {f["name"]: f for f in pf.symbol("Item").meta["fields"]}
+    assert item["id"] == {"name": "id", "line": 8, "type": "UUID", "pk": True, "nullable": False}
+    assert item["owner_id"]["fk"] == "user.id" and item["owner_id"]["nullable"] is False
+    assert item["owner"]["relationship"] and item["owner"]["target"] == "User"
+    assert item["owner"]["many"] is False and item["owner"]["back_populates"] == "items"
+    assert item["note"]["type"] == "str" and item["note"]["nullable"] is True
+
+    post = {f["name"]: f for f in pf.symbol("Post").meta["fields"]}
+    assert "__tablename__" not in post
+    assert post["id"]["type"] == "Integer" and post["id"]["pk"]
+    assert post["author_id"]["fk"] == "authors.id" and post["author_id"]["type"] == "Integer"
+    assert post["title"]["type"] == "str" and post["title"]["unique"]
+    assert post["tags"]["target"] == "Tag" and post["tags"]["many"] is True

@@ -51,6 +51,7 @@ export type EdgeType =
   | 'uses_schema'
   | 'reads_table'
   | 'writes_table'
+  | 'references'
 
 export interface GraphNode {
   id: string
@@ -70,6 +71,33 @@ export interface GraphEdge {
   type: EdgeType
   confidence: 'confirmed' | 'inferred'
   meta: Record<string, unknown>
+}
+
+/** A column of a table (or ORM model), from `meta.columns`. Inherited columns come first. */
+export interface TableColumn {
+  name: string
+  type: string
+  line: number
+  pk?: boolean
+  fk?: string // "user.id"
+  unique?: boolean
+  nullable?: boolean
+}
+
+/** An ORM relationship (`items = Relationship(...)`), from `meta.relationships`. */
+export interface TableRelationship {
+  name: string
+  line: number
+  target: string | null // the model class it points at
+  many: boolean
+  back_populates?: string
+}
+
+export function tableShape(node: GraphNode) {
+  return {
+    columns: (node.meta.columns as TableColumn[] | undefined) ?? [],
+    relationships: (node.meta.relationships as TableRelationship[] | undefined) ?? [],
+  }
 }
 
 export interface Graph {

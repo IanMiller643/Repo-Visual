@@ -1,4 +1,5 @@
 import type { EdgeType, GraphNode } from '@/lib/api'
+import type { Layer } from './buildView'
 
 /** Colours by role. Files use their role (routes, models...), symbols their type. */
 const ROLE_COLORS: Record<string, { bg: string; border: string; label: string }> = {
@@ -32,6 +33,40 @@ export const LEGEND = [
   'orm_model', 'table', 'util', 'unresolved',
 ].map((key) => ({ key, ...ROLE_COLORS[key] }))
 
+/** The three bands of the map. */
+export const LAYER_STYLES: Record<
+  Layer,
+  { title: string; tech: string; unit: string; bg: string; border: string; text: string; empty: string }
+> = {
+  frontend: {
+    title: 'Frontend',
+    tech: 'React · runs in the browser',
+    unit: 'file',
+    bg: 'rgba(59, 130, 246, 0.05)',
+    border: '#93c5fd',
+    text: '#1d4ed8',
+    empty: 'No TypeScript/JavaScript files found.',
+  },
+  backend: {
+    title: 'Backend',
+    tech: 'FastAPI · runs on the server',
+    unit: 'file',
+    bg: 'rgba(22, 163, 74, 0.05)',
+    border: '#86efac',
+    text: '#15803d',
+    empty: 'No Python files found.',
+  },
+  database: {
+    title: 'Database',
+    tech: 'PostgreSQL · tables defined by the ORM models',
+    unit: 'table',
+    bg: 'rgba(217, 119, 6, 0.06)',
+    border: '#fcd34d',
+    text: '#b45309',
+    empty: 'No tables found: no SQLAlchemy/SQLModel models were detected.',
+  },
+}
+
 export const EDGE_STYLES: Record<EdgeType, { color: string; label: string }> = {
   contains: { color: '#cbd5e1', label: 'contains' },
   imports: { color: '#64748b', label: 'imports' },
@@ -41,6 +76,7 @@ export const EDGE_STYLES: Record<EdgeType, { color: string; label: string }> = {
   uses_schema: { color: '#9333ea', label: 'uses schema' },
   reads_table: { color: '#d97706', label: 'reads table' },
   writes_table: { color: '#b91c1c', label: 'writes table' },
+  references: { color: '#92400e', label: 'references' },
 }
 
 export const ALL_EDGE_TYPES = Object.keys(EDGE_STYLES) as EdgeType[]

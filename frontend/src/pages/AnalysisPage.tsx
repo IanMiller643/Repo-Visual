@@ -10,7 +10,7 @@ import { ExplainPanel } from '@/features/findings/ExplainPanel'
 import { FindingsPanel } from '@/features/findings/FindingsPanel'
 import { StructureView } from '@/features/structure/StructureView'
 import { useJob } from '@/hooks/useJob'
-import { api, type Finding, type Job } from '@/lib/api'
+import { api, type Finding, type GraphNode, type Job } from '@/lib/api'
 import { STATUS_VARIANT } from '@/lib/display'
 import { cn } from '@/lib/utils'
 
@@ -62,6 +62,8 @@ function Results({ job }: { job: Job }) {
   const [tab, setTab] = useState<Tab>('findings')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null)
+  // The node whose request flow the map shows on its own (instead of the folder map).
+  const [flowRootId, setFlowRootId] = useState<string | null>(null)
   const [codeTarget, setCodeTarget] = useState<{ path: string; line: number | null; end: number | null } | null>(null)
 
   if (graph.isPending || findings.isPending) return <Centered>Loading graph…</Centered>
@@ -69,9 +71,17 @@ function Results({ job }: { job: Job }) {
   if (findings.isError) return <Centered>{findings.error.message}</Centered>
 
   const summary = job.summary
+  const nodeById = (id: string) => graph.data.nodes.find((n) => n.id === id)
+  const showCode = (node: GraphNode | undefined) => {
+    // A table has no file of its own: show the ORM model class that defines it.
+    if (node?.type === 'table') node = nodeById(((node.meta.models as string[] | undefined) ?? [])[0] ?? '')
+    if (node?.path && node.type !== 'folder') setCodeTarget({ path: node.path, line: node.line, end: node.end_line })
+  }
   const selectNode = (id: string | null) => {
     setSelectedNodeId(id)
-    if (id) setTab('details')
+    if (!id) return
+    setTab('details')
+    showCode(nodeById(id))
   }
 
   return (
@@ -112,6 +122,8 @@ function Results({ job }: { job: Job }) {
             findings={findings.data}
             selectedNodeId={selectedNodeId}
             focusNodeIds={selectedFinding?.node_ids ?? NO_NODES}
+            flowRootId={flowRootId}
+            onExitFlow={() => setFlowRootId(null)}
             onSelectNode={selectNode}
           />
         </main>
@@ -146,7 +158,14 @@ function Results({ job }: { job: Job }) {
                   <ExplainPanel key={selectedFinding.id} jobId={job.id} finding={selectedFinding} />
                 </div>
               ) : (
-                <FindingsPanel findings={findings.data} selectedId={null} onSelect={setSelectedFinding} />
+                <FindingsPanel
+                  findings={findings.data}
+                  selectedId={null}
+                  onSelect={(f) => {
+                    setFlowRootId(null) // a finding is shown on the folder map
+                    setSelectedFinding(f)
+                  }}
+                />
               ))}
             {tab === 'details' &&
               (selectedNodeId ? (
@@ -154,7 +173,8 @@ function Results({ job }: { job: Job }) {
                   graph={graph.data}
                   nodeId={selectedNodeId}
                   onSelectNode={selectNode}
-                  onViewCode={(n) => n.path && setCodeTarget({ path: n.path, line: n.line, end: n.end_line })}
+                  onViewCode={showCode}
+                  onShowFlow={setFlowRootId}
                 />
               ) : (
                 <p className="p-3 text-sm text-muted-foreground">Click a box on the map to see its details.</p>

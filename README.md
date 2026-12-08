@@ -20,7 +20,11 @@ GitHub URL ─► clone (shallow, hooks off, size limits) ─► parse every fil
 - **Nodes:** folder, file, component, hook, api_client, route, schema, service, orm_model, table,
   unresolved
 - **Edges:** contains, imports, renders, calls, http_request, uses_schema, reads_table,
-  writes_table. Each one is marked `confirmed` or `inferred`.
+  writes_table, references (table → table, from foreign keys and relationships). Each one is
+  marked `confirmed` or `inferred`.
+- **Generated API clients** (hey-api / openapi-typescript-codegen) are recognised, so their
+  methods link to the FastAPI routes they call. Router prefixes such as `settings.API_V1_STR`
+  are filled in from the constant's value when it is a plain string.
 - **Rules:** circular imports, routes using the DB session directly, components calling
   `fetch`/`axios` directly, shared `utils` used by only one feature, and features scattered across
   more folders than is typical *for that repo*.
